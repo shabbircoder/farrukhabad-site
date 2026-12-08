@@ -1,0 +1,89 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ---------- helpers ----------
+    function isAdmin() {
+      return request.auth != null
+        && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+    function isVisitor() {
+      return request.auth != null
+        && request.auth.token.firebase.sign_in_provider == 'anonymous';
+    }
+    // A missing settings document means "on".
+    function settingOn(key) {
+      let path = /databases/$(database)/documents/settings/site;
+      return !exists(path) || get(path).data.get(key, true) == true;
+    }
+    function choices() {
+      return ['employment', 'healthcare', 'education', 'agriculture', 'roads',
+              'women', 'youth', 'water', 'other'];
+    }
+
+    // ---------- admins: added by hand in the Firebase console only ----------
+    match /admins/{uid} {
+      allow get: if request.auth != null && request.auth.uid == uid;
+      allow list, write: if false;
+    }
+
+    // ---------- one vote per anonymous browser ----------
+    match /votes/{uid} {
+      allow get: if request.auth != null && request.auth.uid == uid;
+      allow create: if isVisitor()
+        && request.auth.uid == uid
+        && settingOn('pollOpen')
+        && request.resource.data.keys().hasOnly(['choice', 'createdAt'])
+        && request.resource.data.choice in choices()
+        && request.resource.data.createdAt == request.time
+        && countedOnce(uid, request.resource.data.choice);
+      allow list, update, delete: if false;
+    }
+
+    // The vote must raise its counter in the same batch.
+    function countedOnce(uid, choice) {
+      let path = /databases/$(database)/documents/stats/poll;
+      let before = exists(path) ? get(path).data : {};
+      return existsAfter(path)
+        && getAfter(path).data.get(choice, 0) == before.get(choice, 0) + 1;
+    }
+
+    // ---------- public totals (no personal data) ----------
+    match /stats/poll {
+      allow read: if settingOn('showResults') || isAdmin();
+      allow create, update: if isVisitor() && validIncrement();
+      allow delete: if false;
+    }
+
+    // Only +1 on the chosen option and +1 on total, only with a brand new vote.
+    function validIncrement() {
+      let votePath = /databases/$(database)/documents/votes/$(request.auth.uid);
+      let choice = getAfter(votePath).data.choice;
+      let before = resource == null ? {} : resource.data;
+      let after = request.resource.data;
+      return !exists(votePath)
+        && existsAfter(votePath)
+        && after.diff(before).affectedKeys().hasOnly([choice, 'total'])
+        && after[choice] == before.get(choice, 0) + 1
+        && after.total == before.get('total', 0) + 1;
+    }
+
+    // ---------- poll on/off switches ----------
+    match /settings/site {
+      allow read: if true;
+      allow write: if isAdmin()
+        && request.resource.data.keys().hasOnly(['pollOpen', 'showResults']);
+    }
+
+    // ---------- news, videos, photos: admin only ----------
+    match /posts/{postId} {
+      allow read: if true;
+      allow create, update: if isAdmin()
+        && request.resource.data.type in ['news', 'video', 'photo']
+        && request.resource.data.title is string
+        && request.resource.data.title.size() > 0
+        && request.resource.data.title.size() <= 200;
+      allow delete: if isAdmin();
+    }
+  }
+}
